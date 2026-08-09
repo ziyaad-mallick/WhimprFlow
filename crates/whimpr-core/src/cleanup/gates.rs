@@ -66,8 +66,8 @@ pub fn evaluate(raw: &str, cleaned: &str, level: CleanupLevel) -> GateVerdict {
 
     // 2) Must-preserve entities present in raw must survive in cleaned.
     for ent in must_preserve_entities(raw) {
-        if !cleaned.contains(&ent) {
-            return GateVerdict::Fail(GateReason::LostEntity(ent));
+        if !ent.survives_in(cleaned) {
+            return GateVerdict::Fail(GateReason::LostEntity(ent.text));
         }
     }
 
@@ -95,23 +95,96 @@ pub fn evaluate(raw: &str, cleaned: &str, level: CleanupLevel) -> GateVerdict {
     GateVerdict::Pass
 }
 
+/// A token from the raw transcript that cleanup is not allowed to lose, and how
+/// strictly its survival is judged.
+#[derive(Debug, Clone, PartialEq)]
+struct Entity {
+    text: String,
+    kind: EntityKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntityKind {
+    /// A digit-bearing token (phone number, account/order id, version). Compared by
+    /// its digits, per number — see [`number_survives`].
+    Numeric,
+    /// A URL or email. Matched as a substring, because cleanup legitimately
+    /// reshapes what surrounds one — adding a scheme, wrapping it in
+    /// punctuation — without the address itself changing.
+    Address,
+}
+
+impl Entity {
+    /// Whether this entity is still present in `cleaned`.
+    fn survives_in(&self, cleaned: &str) -> bool {
+        match self.kind {
+            EntityKind::Address => cleaned.contains(&self.text),
+            EntityKind::Numeric => number_survives(&digits_of(&self.text), cleaned),
+        }
+    }
+}
+
+/// The digits of `s` in order, everything else dropped.
+fn digits_of(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+/// Whether the number made of `digits` reappears in `cleaned`.
+///
+/// Compared as digit sequences rather than as text, because the system prompt tells
+/// the model to "normalize numbers, dates, times, and currency": `5551234567` comes
+/// back as `555-123-4567` and `50000` as `$50,000`, both correctly. A plain
+/// `cleaned.contains(..)` rejected those and threw away the whole cleanup, pasting
+/// the raw transcript instead — the gate firing on the edit it was asked for.
+///
+/// A mangled digit still fails, which is the corruption this gate exists to catch:
+/// `contains` accepted `12345` inside `123456`.
+///
+/// Matched against ONE token at a time, deliberately. Joining digits across adjacent
+/// tokens would accept "items 1 23 45 shipped" as preserving `12345`, and "call 555,
+/// room 1234, ext 567" as preserving `5551234567` — three unrelated numbers
+/// reassembled into the one being checked for. The cost is that a number the model
+/// split on whitespace (`555 123 4567`) reads as lost, and the raw transcript gets
+/// pasted. That is the safe direction: the user keeps their words, unpolished.
+///
+/// Digits must match exactly, so a number that gains decimal places (`50000` →
+/// `$50,000.00`) also reads as changed. Rare in dictation, and it fails towards raw
+/// rather than towards a wrong number.
+fn number_survives(digits: &str, cleaned: &str) -> bool {
+    if digits.is_empty() {
+        return true;
+    }
+    cleaned
+        .split_whitespace()
+        .any(|tok| digits_of(tok).as_str() == digits)
+}
+
+/// Strip the punctuation cleanup may add around a token, keeping the characters
+/// that are part of an address (`@`, `#`).
+fn trim_edges(tok: &str) -> &str {
+    tok.trim_matches(|c: char| c.is_ascii_punctuation() && c != '@' && c != '#')
+}
+
 /// Tokens that must survive cleanup verbatim: URLs, emails, and *substantial*
 /// digit strings (phone numbers, account/order ids, years, versions — 4+ digits).
 /// Short numbers (1–3 digits) are deliberately NOT protected: they are routinely
 /// and correctly dropped by self-corrections ("meet at 2, actually 3") and by
 /// number normalization, and protecting them made the gate reject legitimate
 /// cleanups and fall back to raw.
-fn must_preserve_entities(text: &str) -> Vec<String> {
+fn must_preserve_entities(text: &str) -> Vec<Entity> {
     let mut out = Vec::new();
     for tok in text.split_whitespace() {
-        let trimmed = tok.trim_matches(|c: char| c.is_ascii_punctuation() && c != '@' && c != '#');
+        let trimmed = trim_edges(tok);
         if trimmed.is_empty() {
             continue;
         }
-        let is_url = trimmed.contains("://") || trimmed.contains(".com") || trimmed.contains('@');
+        let is_address =
+            trimmed.contains("://") || trimmed.contains(".com") || trimmed.contains('@');
         let digit_count = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
-        if is_url || digit_count >= 4 {
-            out.push(trimmed.to_string());
+        if is_address {
+            out.push(Entity { text: trimmed.to_string(), kind: EntityKind::Address });
+        } else if digit_count >= 4 {
+            out.push(Entity { text: trimmed.to_string(), kind: EntityKind::Numeric });
         }
     }
     out
@@ -165,6 +238,72 @@ mod tests {
         let clean = "Transfer money to the account."; // lost 500 and 12345
         let v = evaluate(raw, clean, CleanupLevel::Light);
         assert!(matches!(v, GateVerdict::Fail(GateReason::LostEntity(_))));
+    }
+
+    #[test]
+    fn a_mangled_digit_does_not_satisfy_the_number_it_replaced() {
+        // The model dropped a digit off the order id. Substring matching accepted
+        // this, because "12345" is inside "123456" — so the one gate whose whole
+        // job is protecting identifiers waved through a corrupted one.
+        let raw = "the order id is 12345";
+        let clean = "The order id is 123456.";
+        assert_eq!(
+            evaluate(raw, clean, CleanupLevel::Light),
+            GateVerdict::Fail(GateReason::LostEntity("12345".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_number_survives_the_punctuation_cleanup_adds_around_it() {
+        // Sentence-final punctuation and capitalization are exactly what cleanup is
+        // for; tightening the match must not start rejecting them.
+        let raw = "call me on 5551234567 tomorrow";
+        let clean = "Call me on 5551234567 tomorrow.";
+        assert!(evaluate(raw, clean, CleanupLevel::Light).passed());
+    }
+
+    #[test]
+    fn a_normalized_number_is_not_treated_as_lost() {
+        // The system prompt asks for exactly these edits (rule 8, "normalize
+        // numbers, dates, times, and currency"), and the gate used to reject them
+        // and paste the raw transcript instead.
+        assert!(
+            evaluate(
+                "call me on 5551234567 tomorrow",
+                "Call me on 555-123-4567 tomorrow.",
+                CleanupLevel::Light
+            )
+            .passed(),
+            "a reformatted phone number has not been lost"
+        );
+        assert!(
+            evaluate(
+                "please transfer 50000 rupees to the vendor",
+                "Please transfer 50,000 rupees to the vendor.",
+                CleanupLevel::Light
+            )
+            .passed(),
+            "a thousands separator has not been lost"
+        );
+    }
+
+    #[test]
+    fn unrelated_numbers_cannot_be_reassembled_into_the_missing_one() {
+        // Every digit of "12345" is present here, in order — as three other numbers.
+        // Matching per token rather than across the line is what keeps this a failure.
+        assert_eq!(
+            evaluate("order 12345 shipped", "Order 1 23 45 shipped.", CleanupLevel::Light),
+            GateVerdict::Fail(GateReason::LostEntity("12345".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_url_may_gain_a_scheme() {
+        // Addresses stay substring-matched: the model adding "https://" has not
+        // lost the address, and failing here would send the user raw text instead.
+        let raw = "the docs are at example.com/setup okay";
+        let clean = "The docs are at https://example.com/setup.";
+        assert!(evaluate(raw, clean, CleanupLevel::Light).passed());
     }
 
     #[test]
