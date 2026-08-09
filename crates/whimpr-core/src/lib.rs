@@ -12,6 +12,7 @@
 pub mod asr;
 pub mod cleanup;
 pub mod dictionary;
+pub mod persist;
 pub mod settings;
 pub mod state;
 pub mod stats;
