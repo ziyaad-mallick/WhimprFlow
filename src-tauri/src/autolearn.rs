@@ -177,6 +177,32 @@ const COMMON: &[&str] = &[
     "yeah", "hey", "hello", "please", "thanks", "thank", "message", "email", "text", "call",
 ];
 
+/// Days, months and relative dates. Checked ONLY on the replacement word, never on
+/// the word it replaced.
+///
+/// As a replacement, one of these is a change of plan rather than a mis-hearing:
+/// "meet monday" corrected to "Tuesday" is new information, and it arrives Titlecase,
+/// so nothing else in the chain stops it becoming a permanent spelling rule.
+///
+/// As the word being replaced it is ordinary, which is why this is not in COMMON:
+/// April, May, June and August are all given names, so "the invoice is due in august"
+/// corrected to "Augusta" is exactly the kind of name this feature exists to learn.
+const DATE_WORDS: &[&str] = &[
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "today",
+    "tomorrow", "yesterday", "tonight", "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+];
+
+/// Ceiling on the normalized edit distance between the word that was replaced and
+/// its replacement, above which we assume a change of mind rather than a mis-hear.
+///
+/// A real recognition error is close to what was said — "monvi" for "Manvi" is 0.2.
+/// The previous 0.6 was loose enough to learn "monday" → "Tuesday" (0.57), which
+/// then became a spelling rule the prompt is told to treat as authoritative. 0.4
+/// keeps genuine mishears and drops the rest; the dictionary's own matcher uses a
+/// comparable 0.34.
+const MAX_MISHEAR_DISTANCE: f32 = 0.4;
+
 /// Detect a single clean one-word correction: exactly one word removed from the
 /// inserted text and one word added in the field, both distinctive and phonetically
 /// close, with the new word looking like a proper noun. Returns `(mishear, correct)`.
@@ -211,11 +237,16 @@ pub fn detect_correction(inserted: &str, after: &str) -> Option<(String, String)
     if is_common(&correct) || is_common(&mishear) {
         return None;
     }
+    // A day or month arriving as the replacement is a change of plan, not a
+    // mis-hearing. Only checked on the replacement — see DATE_WORDS.
+    if is_date_word(&correct) {
+        return None;
+    }
     // The correction should look like a name (Titlecase) and be phonetically close
     // to what it replaced (a real mishear, not an unrelated rewrite).
     let titled = correct.chars().next().is_some_and(|c| c.is_uppercase());
     let d = norm_levenshtein(&mishear, &correct);
-    if titled && d > 0.0 && d <= 0.6 {
+    if titled && d > 0.0 && d <= MAX_MISHEAR_DISTANCE {
         Some((mishear, correct))
     } else {
         None
@@ -225,6 +256,11 @@ pub fn detect_correction(inserted: &str, after: &str) -> Option<(String, String)
 fn is_common(w: &str) -> bool {
     let lc = w.to_lowercase();
     COMMON.contains(&lc.as_str())
+}
+
+fn is_date_word(w: &str) -> bool {
+    let lc = w.to_lowercase();
+    DATE_WORDS.contains(&lc.as_str())
 }
 
 /// Levenshtein distance normalized by the longer length (0 = identical, 1 = totally
@@ -260,6 +296,43 @@ mod tests {
     fn ignores_multi_word_changes() {
         // More than one word changed → too ambiguous, skip.
         assert_eq!(detect_correction("meet at noon monvi", "see you later Manvi"), None);
+    }
+
+    #[test]
+    fn ignores_a_change_of_mind_about_the_day() {
+        // "monday" -> "Tuesday" is 0.57 apart: Titlecase, alphabetic, one clean swap,
+        // and it used to be learned as a permanent spelling rule, after which the
+        // cleanup prompt treats the dictionary as the spelling authority and quietly
+        // rewrites "monday" to "Tuesday" in later dictations.
+        assert_eq!(
+            detect_correction("lets meet on monday", "lets meet on Tuesday"),
+            None
+        );
+        assert_eq!(
+            detect_correction("the invoice is due in august", "the invoice is due in October"),
+            None
+        );
+    }
+
+    #[test]
+    fn still_learns_a_name_that_sounds_like_a_month() {
+        // The date guard only looks at the replacement, so a month heard in place of
+        // a name is still learnable — April, May, June and August are all names.
+        assert_eq!(
+            detect_correction("the invoice is due in august", "the invoice is due in Augusta"),
+            Some(("august".to_string(), "Augusta".to_string()))
+        );
+    }
+
+    #[test]
+    fn ignores_a_replacement_too_far_from_what_was_said() {
+        // Swapping a word for a name it only half resembles: "north" -> "Norway" is
+        // 0.5 apart, inside the old 0.6 bound and outside the new one. A dictionary
+        // entry here would rewrite "north" to "Norway" from then on.
+        assert_eq!(
+            detect_correction("we should route it north", "we should route it Norway"),
+            None
+        );
     }
 
     #[test]
