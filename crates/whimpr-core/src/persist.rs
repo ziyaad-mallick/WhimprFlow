@@ -64,7 +64,7 @@ pub fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     match serde_json::from_str(&raw) {
         Ok(value) => value,
         Err(e) => {
-            let kept = sibling(path, ".corrupt");
+            let kept = quarantine_path(path);
             let moved = std::fs::rename(path, &kept).is_ok();
             eprintln!(
                 "[whimpr] {} is not valid JSON ({e}) — starting from defaults; {}",
@@ -78,6 +78,27 @@ pub fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
             T::default()
         }
     }
+}
+
+/// Where to move a file that could not be parsed.
+///
+/// Never reuses a name. Quarantining to a fixed `<name>.corrupt` means a second
+/// corruption overwrites the evidence from the first, and the first is the one that
+/// held the user's real data — the second was written by us after we had already
+/// fallen back to defaults.
+fn quarantine_path(path: &Path) -> PathBuf {
+    let first = sibling(path, ".corrupt");
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..100u32 {
+        let candidate = sibling(path, &format!(".corrupt.{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    // A hundred quarantined copies means something is very wrong; stop making files.
+    first
 }
 
 /// `path` with `suffix` appended to its file name (`stats.json` → `stats.json.tmp`).
@@ -155,6 +176,28 @@ mod tests {
         let path = dir.join("absent.json");
         assert_eq!(load_json::<Doc>(&path), Doc::default());
         assert!(!path.with_file_name("absent.json.corrupt").exists());
+    }
+
+    #[test]
+    fn a_second_corruption_does_not_overwrite_the_first() {
+        // The first quarantined copy is the one holding the user's real data; the
+        // second was written by us after we had already fallen back to defaults.
+        let dir = TempDir::new();
+        let path = dir.join("doc.json");
+
+        std::fs::write(&path, "first bad copy").unwrap();
+        let _: Doc = load_json(&path);
+        std::fs::write(&path, "second bad copy").unwrap();
+        let _: Doc = load_json(&path);
+
+        assert_eq!(
+            std::fs::read_to_string(path.with_file_name("doc.json.corrupt")).unwrap(),
+            "first bad copy"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.with_file_name("doc.json.corrupt.2")).unwrap(),
+            "second bad copy"
+        );
     }
 
     #[test]
