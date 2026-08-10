@@ -25,7 +25,7 @@ mod imp {
     use std::path::PathBuf;
     use super::DictEntryDto;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
@@ -98,7 +98,16 @@ mod imp {
     /// Bundle id of the app that was frontmost at record-start = the paste target.
     /// Cleanup uses it to format for the medium (email vs. text vs. chat).
     static TARGET_APP: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-    static CAPTURE: OnceLock<Mutex<Option<whimpr_audio::CaptureHandle>>> = OnceLock::new();
+    /// The live capture, tagged with the session that asked for it.
+    ///
+    /// The tag is the whole point. `whimpr_audio::start` blocks until the device is
+    /// open, so it runs on its own thread and the handle lands in this slot LATER —
+    /// possibly after the session that wanted it has already ended. Storing the
+    /// session id lets the late arrival notice that and stop itself, and stops a
+    /// finished session's stop-path from picking up a handle that belongs to nobody.
+    static CAPTURE: OnceLock<Mutex<Option<(u64, whimpr_audio::CaptureHandle)>>> = OnceLock::new();
+    /// Session id the microphone is currently supposed to belong to; 0 = none.
+    static ACTIVE_CAPTURE_SESSION: AtomicU64 = AtomicU64::new(0);
     static ASR: OnceLock<Arc<whimpr_asr::WhisperEngine>> = OnceLock::new();
     static OPENAI: OnceLock<Mutex<Option<whimpr_cleanup::OpenAiProvider>>> = OnceLock::new();
     static ANTHROPIC: OnceLock<Mutex<Option<whimpr_cleanup::AnthropicProvider>>> = OnceLock::new();
@@ -437,6 +446,35 @@ mod imp {
         }
     }
 
+    /// Release this session's claim on the microphone and take its handle, if the
+    /// device finished opening in time.
+    ///
+    /// Revoking the claim FIRST is what makes the race safe: from this moment a
+    /// handle still in flight will see the claim is gone and stop itself instead of
+    /// landing in the slot. Returns `None` when the slot is empty, or when it holds
+    /// some other session's handle — that one gets stopped rather than returned,
+    /// because its audio was recorded outside this dictation and must not be
+    /// transcribed and pasted as if it belonged to it.
+    fn take_capture(session_id: u64) -> Option<whimpr_audio::CaptureHandle> {
+        ACTIVE_CAPTURE_SESSION.store(0, Ordering::SeqCst);
+        let slot = CAPTURE.get_or_init(|| Mutex::new(None));
+        // Scope the guard: stopping a capture joins its thread, and that must not
+        // happen while the slot is locked.
+        let taken = slot.lock().unwrap().take();
+        match taken {
+            Some((id, handle)) if id == session_id => Some(handle),
+            Some((id, handle)) => {
+                eprintln!(
+                    "[whimpr] dropping a stray capture from session {id} while finishing \
+                     {session_id} — its audio is not this dictation's"
+                );
+                let _ = handle.stop();
+                None
+            }
+            None => None,
+        }
+    }
+
     fn apply_action(app: &AppHandle, action: Action) {
         match action {
             Action::ShowBar(bar) => {
@@ -452,8 +490,13 @@ mod imp {
             }
             // Start the microphone; stream real RMS bars to the pill waveform.
             // Runs off the tap thread so the mic-permission prompt can't stall keys.
-            Action::StartCapture { .. } => {
+            Action::StartCapture { session, .. } => {
                 let app_thread = app.clone();
+                let session_id = session.0;
+                // Claim the microphone for this session before the device opens, so
+                // the stop path can revoke the claim even while start is still in
+                // flight.
+                ACTIVE_CAPTURE_SESSION.store(session_id, Ordering::SeqCst);
                 std::thread::spawn(move || {
                     let app_cb = app_thread.clone();
                     match whimpr_audio::start(move |bars| {
@@ -464,7 +507,24 @@ mod imp {
                         );
                     }) {
                         Ok(handle) => {
-                            *CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(handle);
+                            let slot = CAPTURE.get_or_init(|| Mutex::new(None));
+                            let mut guard = slot.lock().unwrap();
+                            // The session ended while the device was opening — a quick
+                            // tap, an Esc, or the cap. Nobody is coming to stop this
+                            // handle, and leaving it in the slot means the mic keeps
+                            // recording with the pill showing idle, and the NEXT
+                            // dictation stops it and pastes a transcript of everything
+                            // recorded in between.
+                            if ACTIVE_CAPTURE_SESSION.load(Ordering::SeqCst) != session_id {
+                                drop(guard);
+                                let _ = handle.stop();
+                                eprintln!(
+                                    "[whimpr] mic opened after session {session_id} ended — \
+                                     stopped it instead of leaving it live"
+                                );
+                                return;
+                            }
+                            *guard = Some((session_id, handle));
                         }
                         Err(e) => eprintln!("[whimpr] mic capture failed to start: {e}"),
                     }
@@ -473,7 +533,7 @@ mod imp {
             // Stop the mic, transcribe the buffered audio, and advance the machine.
             Action::StopCaptureAndFinalize { session } => {
                 let app2 = app.clone();
-                let handle = CAPTURE.get().and_then(|slot| slot.lock().unwrap().take());
+                let handle = take_capture(session.0);
                 std::thread::spawn(move || {
                     // Whatever happens, return the pill to idle (done -> idle).
                     let finish =
@@ -533,11 +593,9 @@ mod imp {
                     finish();
                 });
             }
-            Action::DiscardCapture { .. } => {
-                if let Some(slot) = CAPTURE.get() {
-                    if let Some(handle) = slot.lock().unwrap().take() {
-                        let _ = handle.stop();
-                    }
+            Action::DiscardCapture { session } => {
+                if let Some(handle) = take_capture(session.0) {
+                    let _ = handle.stop();
                 }
             }
             // The ASR path (StopCaptureAndFinalize) now drives pipeline completion.
