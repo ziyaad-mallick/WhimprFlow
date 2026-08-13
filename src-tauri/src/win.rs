@@ -12,7 +12,7 @@
 
 #![cfg(target_os = "windows")]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -44,7 +44,13 @@ static RECORDING: AtomicBool = AtomicBool::new(false);
 /// Set once at startup if no Whisper model file exists on disk at all —
 /// distinct from "still loading". Mirrors the macOS flag in `hotkey.rs`.
 static ASR_MODEL_MISSING: AtomicBool = AtomicBool::new(false);
-static CAPTURE: OnceLock<Mutex<Option<whimpr_audio::CaptureHandle>>> = OnceLock::new();
+/// The live capture, tagged with the key-press that asked for it. See
+/// `take_capture` for why the tag exists.
+static CAPTURE: OnceLock<Mutex<Option<(u64, whimpr_audio::CaptureHandle)>>> = OnceLock::new();
+/// Press id the microphone currently belongs to; 0 = none.
+static ACTIVE_CAPTURE_SESSION: AtomicU64 = AtomicU64::new(0);
+/// Hands out capture ids. Starts at 1 so 0 always means "no claim".
+static NEXT_CAPTURE_SESSION: AtomicU64 = AtomicU64::new(1);
 static ASR: OnceLock<Arc<whimpr_asr::WhisperEngine>> = OnceLock::new();
 static LOCAL: OnceLock<Mutex<Option<crate::local_llm::LocalWorker>>> = OnceLock::new();
 static OPENAI: OnceLock<Mutex<Option<whimpr_cleanup::OpenAiProvider>>> = OnceLock::new();
@@ -232,15 +238,57 @@ fn record_dictation(text: &str, duration_secs: f32, app: Option<String>) {
 
 // ── The push-to-talk pipeline ───────────────────────────────────────────────────
 
+/// Release the claim on the microphone and take this session's handle. Mirrors
+/// `hotkey::take_capture` on macOS — see the comment there for why the claim is
+/// revoked before the take. There is no hold-minimum on this platform, so the race
+/// it closes fires on any momentary tap of Right Ctrl.
+fn take_capture() -> Option<whimpr_audio::CaptureHandle> {
+    // Read and revoke in one operation, so a handle arriving between the two can't
+    // see a claim that is about to be dropped.
+    let session_id = ACTIVE_CAPTURE_SESSION.swap(0, Ordering::SeqCst);
+    let slot = CAPTURE.get_or_init(|| Mutex::new(None));
+    let taken = slot.lock().unwrap().take();
+    match taken {
+        Some((id, handle)) if id == session_id => Some(handle),
+        Some((id, handle)) => {
+            eprintln!(
+                "[whimpr:win] dropping a stray capture from session {id} while finishing \
+                 {session_id} — its audio is not this dictation's"
+            );
+            let _ = handle.stop();
+            None
+        }
+        None => None,
+    }
+}
+
 fn on_ptt_down() {
     if RECORDING.swap(true, Ordering::SeqCst) {
         return; // already recording
     }
     let _ = now_ms();
+    // Claim the mic for this press before the device opens, so a release that
+    // arrives first can revoke the claim.
+    let session_id = NEXT_CAPTURE_SESSION.fetch_add(1, Ordering::SeqCst);
+    ACTIVE_CAPTURE_SESSION.store(session_id, Ordering::SeqCst);
     emit_bar("recording");
-    std::thread::spawn(|| match whimpr_audio::start(|_: &[f32]| {}) {
+    std::thread::spawn(move || match whimpr_audio::start(|_: &[f32]| {}) {
         Ok(handle) => {
-            *CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(handle);
+            let slot = CAPTURE.get_or_init(|| Mutex::new(None));
+            let mut guard = slot.lock().unwrap();
+            // Key already released: nobody will stop this handle, so the mic would
+            // stay live with the pill idle, and the next press would stop it and
+            // paste a transcript of everything recorded in between.
+            if ACTIVE_CAPTURE_SESSION.load(Ordering::SeqCst) != session_id {
+                drop(guard);
+                let _ = handle.stop();
+                eprintln!(
+                    "[whimpr:win] mic opened after the key was released — stopped it \
+                     instead of leaving it live"
+                );
+                return;
+            }
+            *guard = Some((session_id, handle));
         }
         Err(e) => eprintln!("[whimpr:win] mic capture failed: {e}"),
     });
@@ -252,7 +300,7 @@ fn on_ptt_up() {
     }
     emit_bar("idle");
     let app = foreground_app();
-    let handle = CAPTURE.get().and_then(|slot| slot.lock().unwrap().take());
+    let handle = take_capture();
     std::thread::spawn(move || {
         // Below ~600ms is very likely an accidental brief tap, so don't alarm
         // the user over it — only surface a loud diagnostic for holds long
