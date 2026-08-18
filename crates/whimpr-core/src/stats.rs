@@ -96,17 +96,13 @@ fn wpm(words: u64, secs: f64) -> u32 {
 
 impl StatsStore {
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        crate::persist::load_json(path)
     }
 
+    /// Persist the log. Called after every dictation, so it must never be able to
+    /// leave a half-written file behind — see [`crate::persist`].
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, serde_json::to_string_pretty(self).unwrap_or_default())
+        crate::persist::save_json(path, self)
     }
 
     /// Append one completed dictation.

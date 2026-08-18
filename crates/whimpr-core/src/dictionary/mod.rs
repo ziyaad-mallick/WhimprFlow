@@ -38,21 +38,15 @@ pub struct DictionaryStore {
 }
 
 impl DictionaryStore {
-    /// Load from `path`, returning an empty store if missing or unreadable.
+    /// Load from `path`, returning an empty store if it is missing. An unreadable
+    /// file is kept aside rather than discarded — see [`crate::persist`].
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        crate::persist::load_json(path)
     }
 
-    /// Persist to `path` (creating parent dirs).
+    /// Persist to `path` (creating parent dirs) without risking the last good copy.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self).unwrap_or_default();
-        std::fs::write(path, json)
+        crate::persist::save_json(path, self)
     }
 
     /// Add or merge an entry, de-duplicating by spelling (case-insensitive).

@@ -39,6 +39,11 @@ pub struct StateMachine {
     next_session: u64,
     /// Timestamp the last session ended, for cooldown debouncing.
     last_end_ms: Option<u64>,
+    /// The most recent timestamp any input carried. [`PipelineEvent`]s have no
+    /// clock of their own, so this is what lets a commit stamp `last_end_ms` and
+    /// actually arm the cooldown. The shell ticks every 100 ms, so it is never
+    /// more than a tick stale — well inside [`COOLDOWN_MS`].
+    now_ms: u64,
 }
 
 impl Default for StateMachine {
@@ -47,6 +52,7 @@ impl Default for StateMachine {
             state: DictationState::Idle,
             next_session: 1,
             last_end_ms: None,
+            now_ms: 0,
         }
     }
 }
@@ -72,6 +78,9 @@ impl StateMachine {
 
     /// Advance the machine by one input, returning the side-effects to perform.
     pub fn step(&mut self, input: Input) -> Vec<Action> {
+        if let Some(at_ms) = input_time(input) {
+            self.now_ms = at_ms;
+        }
         match input {
             Input::Trigger(t) => self.on_trigger(t),
             Input::Pipeline(p) => self.on_pipeline(p),
@@ -160,12 +169,17 @@ impl StateMachine {
                 // Session is over internally; the shell decides how long "done" lingers
                 // before the pill returns to idle.
                 self.state = DictationState::Idle;
+                // Arm the cooldown. Without this the debounce only ever applied
+                // after a cancel or a lone tap — i.e. never on the path every
+                // dictation actually takes.
+                self.last_end_ms = Some(self.now_ms);
                 vec![Action::ShowBar(BarState::Done)]
             }
             (DictationState::Finalizing { session }, PipelineEvent::Failed { session: s })
                 if s == session =>
             {
                 self.state = DictationState::Idle;
+                self.last_end_ms = Some(self.now_ms);
                 vec![Action::ShowBar(BarState::Idle)]
             }
             _ => vec![],
@@ -233,6 +247,11 @@ impl StateMachine {
         ]
     }
 
+    #[cfg(test)]
+    fn last_end_ms(&self) -> Option<u64> {
+        self.last_end_ms
+    }
+
     fn cancel(&mut self, session: Option<SessionId>, at_ms: u64) -> Vec<Action> {
         self.state = DictationState::Idle;
         self.last_end_ms = Some(at_ms);
@@ -243,6 +262,18 @@ impl StateMachine {
         actions.push(Action::ShowBar(BarState::Cancelled));
         actions.push(Action::ShowBar(BarState::Idle));
         actions
+    }
+}
+
+/// The timestamp an input carries, if any. `PipelineEvent`s carry none —
+/// [`StateMachine::now_ms`] stands in for them.
+fn input_time(input: Input) -> Option<u64> {
+    match input {
+        Input::Tick { now_ms } => Some(now_ms),
+        Input::Trigger(TriggerToken::Down { at_ms, .. })
+        | Input::Trigger(TriggerToken::Up { at_ms, .. })
+        | Input::Trigger(TriggerToken::Cancel { at_ms }) => Some(at_ms),
+        Input::Trigger(TriggerToken::NormalKeyDuringArm) | Input::Pipeline(_) => None,
     }
 }
 
@@ -314,20 +345,50 @@ mod tests {
     }
 
     #[test]
-    fn cooldown_suppresses_immediate_retrigger() {
+    fn cooldown_suppresses_immediate_retrigger_after_a_commit() {
+        // The path every dictation takes: hold, release, pipeline commits. The
+        // cooldown has to arm here or it never arms at all.
         let mut m = StateMachine::new();
         m.step(down(BindingId::PushToTalk, 0));
         m.step(up(BindingId::PushToTalk, 1_000)); // finalize
         m.step(Input::Pipeline(PipelineEvent::Committed { session: SessionId(1) }));
-        // last_end came from... pipeline doesn't set last_end; cancel/tick do.
-        // A press during cooldown after a *cancel* is what we guard; verify via cancel path.
-        let mut m2 = StateMachine::new();
-        m2.step(down(BindingId::PushToTalk, 0));
-        m2.step(Input::Trigger(TriggerToken::Cancel { at_ms: 100 })); // sets last_end=100
-        let a = m2.step(down(BindingId::PushToTalk, 100 + COOLDOWN_MS - 1));
+        assert_eq!(
+            m.last_end_ms(),
+            Some(1_000),
+            "a commit stamps the end time from the last input the machine saw"
+        );
+
+        let a = m.step(down(BindingId::PushToTalk, 1_000 + COOLDOWN_MS - 1));
         assert!(a.is_empty(), "a press within the cooldown window is ignored");
-        let a = m2.step(down(BindingId::PushToTalk, 100 + COOLDOWN_MS + 1));
+        assert!(matches!(m.state(), DictationState::Idle));
+
+        let a = m.step(down(BindingId::PushToTalk, 1_000 + COOLDOWN_MS + 1));
+        assert!(
+            a.iter().any(|x| matches!(x, Action::StartCapture { .. })),
+            "a press after the cooldown starts a new session"
+        );
+    }
+
+    #[test]
+    fn cooldown_suppresses_immediate_retrigger_after_a_cancel() {
+        let mut m = StateMachine::new();
+        m.step(down(BindingId::PushToTalk, 0));
+        m.step(Input::Trigger(TriggerToken::Cancel { at_ms: 100 }));
+        let a = m.step(down(BindingId::PushToTalk, 100 + COOLDOWN_MS - 1));
+        assert!(a.is_empty(), "a press within the cooldown window is ignored");
+        let a = m.step(down(BindingId::PushToTalk, 100 + COOLDOWN_MS + 1));
         assert!(!a.is_empty(), "a press after cooldown starts a new session");
+    }
+
+    #[test]
+    fn a_tick_keeps_the_clock_fresh_for_a_later_commit() {
+        // A hands-free session ended by the cap finalizes on a tick; the commit
+        // that follows must stamp the tick's time, not the key-down time.
+        let mut m = StateMachine::new();
+        m.step(down(BindingId::HandsFree, 0));
+        m.step(Input::Tick { now_ms: SESSION_CAP_MS });
+        m.step(Input::Pipeline(PipelineEvent::Committed { session: SessionId(1) }));
+        assert_eq!(m.last_end_ms(), Some(SESSION_CAP_MS));
     }
 
     #[test]
