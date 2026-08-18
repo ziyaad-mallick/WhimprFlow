@@ -228,11 +228,24 @@ fn set_api_key(provider: String, key: String) -> Result<(), String> {
     let entry =
         keyring::Entry::new("com.whimpr.whimprflow", account).map_err(|e| e.to_string())?;
     let key = key.trim();
-    // Delete any existing item first so the new one is created by (and readable to)
-    // this app — a key added via the `security` CLI isn't readable by the app.
+    if key.is_empty() {
+        // Empty means "forget this key".
+        let _ = entry.delete_credential();
+        hotkey::rebuild_providers();
+        return Ok(());
+    }
+    // The delete is deliberate: an item added via the `security` CLI isn't readable
+    // by this app, so the replacement has to be created BY us. But deleting before
+    // the write means a failed write leaves the user with no key at all — and they
+    // are not told, because the Hub discards command errors. So keep a copy of the
+    // old one and put it back if the write fails.
+    let previous = entry.get_password().ok();
     let _ = entry.delete_credential();
-    if !key.is_empty() {
-        entry.set_password(key).map_err(|e| e.to_string())?;
+    if let Err(e) = entry.set_password(key) {
+        if let Some(prev) = previous {
+            let _ = entry.set_password(&prev);
+        }
+        return Err(e.to_string());
     }
     hotkey::rebuild_providers();
     Ok(())
